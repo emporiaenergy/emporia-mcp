@@ -9,6 +9,30 @@ import { EmporiaApiService } from "./services/api.js";
 import { log } from "./utils/log.js";
 import { registerEmporiaTools } from "./tools/emporia.js";
 import { randomUUID } from "crypto";
+/**
+ * Cognito access tokens carry no email claim, and the Emporia API identifies customers by email, so it rejects them (403).
+ * MCP clients send back whatever `access_token` they were given as the bearer token, so hand them the ID token instead.
+ * Anything that is not a JSON token response with an `id_token` is returned untouched.
+ */
+function idTokenAsAccessToken(data) {
+    try {
+        const tokens = JSON.parse(data);
+        if (typeof tokens?.id_token !== "string") {
+            log("OAuth token response has no id_token; returning it unchanged", null, "error", "EXPRESS");
+            return data;
+        }
+        const swapped = { ...tokens, access_token: tokens.id_token };
+        // The ID token can outlive or expire before the access token, so report its own lifetime.
+        const exp = JSON.parse(Buffer.from(tokens.id_token.split(".")[1], "base64url").toString()).exp;
+        if (typeof exp === "number") {
+            swapped.expires_in = Math.max(exp - Math.floor(Date.now() / 1000), 0);
+        }
+        return JSON.stringify(swapped);
+    }
+    catch {
+        return data;
+    }
+}
 async function main() {
     const AUTH_URL = process.env.EMPORIA_AUTH_ORIGIN || "https://auth.emporiaenergy.com";
     const MCP_URL = process.env.EMPORIA_MCP_ORIGIN || "https://mcp.emporiaenergy.com";
@@ -76,8 +100,12 @@ async function main() {
     const app = express();
     const PORT = 50061;
     app.use(cors());
+    // Body parsers reject compressed request bodies (415) instead of decompressing them, so no decompressor ever runs on
+    // unauthenticated input. No MCP or OAuth client sends a compressed request body.
+    const jsonBody = express.json({ inflate: false });
+    const urlencodedBody = express.urlencoded({ extended: true, inflate: false });
     // StreamableHttp endpoint
-    app.all("/streamable", express.json(), async (req, res) => {
+    app.all("/streamable", jsonBody, async (req, res) => {
         try {
             const sessionId = req.headers["mcp-session-id"];
             let transport;
@@ -275,7 +303,7 @@ async function main() {
         };
         res.status(200).json(oauthMetadata);
     });
-    app.post("/oauth/register", express.json(), (req, res) => {
+    app.post("/oauth/register", jsonBody, (req, res) => {
         res.json({
             client_id: COGNITO_CLIENT_ID,
             redirect_uris: req.body.redirect_uris,
@@ -344,7 +372,7 @@ async function main() {
             error_description: "No authorization code received",
         });
     });
-    app.post("/oauth/token", express.urlencoded({ extended: true }), async (req, res) => {
+    app.post("/oauth/token", urlencodedBody, async (req, res) => {
         const body = { ...req.body };
         body.redirect_uri = `${MCP_URL}/oauth/callback`;
         const params = new URLSearchParams(body);
@@ -358,7 +386,7 @@ async function main() {
                 body: params,
             });
             const data = await response.text();
-            res.status(response.status).send(data);
+            res.status(response.status).send(response.ok ? idTokenAsAccessToken(data) : data);
         }
         catch (error) {
             log("OAuth token request failed", error, "error");
